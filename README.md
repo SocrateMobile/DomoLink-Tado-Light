@@ -46,10 +46,11 @@ Calculs exécutés localement et mis à jour en temps réel :
 * **Risque de moisissure** : Indice 4 niveaux (`normal`, `low`, `medium`, `high`) avec capteur binaire d'alerte.
 * **Conseil d'aération** : Compare la teneur en eau intérieure et extérieure pour vous indiquer si aérer va assécher ou humidifier votre pièce.
 
-### 3. 🪟 Protection fenêtres ouvertes (100% Locale)
+### 3. 🪟 Protection fenêtres ouvertes & Chute thermique (100% Locale)
 Associez n'importe quel capteur de contact de porte/fenêtre (`binary_sensor.*`) :
 * Dès l'ouverture de la fenêtre, le thermostat de la pièce est basculé sur `OFF` (hors-gel).
 * À la fermeture, la programmation ou la consigne précédente est automatiquement restaurée.
+* **Détection de chute thermique rapide (optionnelle, désactivée par défaut)** : via l'interrupteur **Protection Chute Thermique**, vous pouvez activer la coupure temporaire (15 min max ou reprise de hausse) lorsqu'une baisse brutale d'au moins 0,5 °C en 5 minutes est détectée sans capteur physique.
 
 ### 4. ⚡ Boutons de confort & Services 1-clic
 * **Reprendre programmation partout** : Rétablit le mode `AUTO` sur l'ensemble de vos thermostats.
@@ -62,10 +63,9 @@ Associez n'importe quel capteur de contact de porte/fenêtre (`binary_sensor.*`)
 ## 📦 Installation
 
 ### Via HACS (Recommandé)
-1. Ouvrez **HACS** dans votre Home Assistant.
-2. Cliquez sur les 3 points en haut à droite > **Dépôts personnalisés** (*Custom repositories*).
-3. Ajoutez l'URL de votre dépôt GitHub et choisissez la catégorie **Intégration**.
-4. Recherchez **DomoLink-Tado-Light**, cliquez sur **Télécharger** et redémarrez Home Assistant.
+1. Ouvrez **HACS** > **Intégrations** dans votre Home Assistant.
+2. Recherchez **DomoLink-Tado-Light**, cliquez sur **Télécharger** et redémarrez Home Assistant.
+3. *(Si elle n'apparaît pas encore, ajoutez `https://github.com/SocrateMobile/DomoLink-Tado-Light` via les 3 points > **Dépôts personnalisés**, catégorie **Intégration**.)*
 
 ### Installation Manuelle
 1. Téléchargez le dossier `custom_components/domolink_tado_light`.

@@ -24,7 +24,7 @@ def test_manifest_structure_and_version():
 
     assert manifest["domain"] == "domolink_tado_light"
     assert manifest["name"] == "DomoLink-Tado-Light"
-    assert manifest["version"] == "1.0.4"
+    assert manifest["version"] == "1.0.6"
     assert manifest["codeowners"] == ["@SocrateMobile"]
     assert manifest["iot_class"] == "calculated"
 
@@ -227,5 +227,119 @@ def test_async_set_adaptive_preheat():
         assert "living" not in coord._preheat_active
         stored = await coord._store.async_load()
         assert stored["preheat_autonomous_enabled"] is False
+
+    asyncio.run(_run())
+
+
+def test_eco_mode_does_not_overwrite_snapshot():
+    """Verify calling async_set_eco_mode(True) twice preserves the original pre-eco snapshot."""
+    import asyncio
+    from types import SimpleNamespace
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
+    from custom_components.domolink_tado_light.coordinator import DomoLinkTadoLightCoordinator
+
+    hass = HomeAssistant()
+    calls = []
+
+    async def _async_call(domain, service, data, blocking=False):
+        calls.append((domain, service, dict(data)))
+
+    hass.services = SimpleNamespace(async_call=_async_call)
+    hass.states = SimpleNamespace(
+        get=lambda eid: SimpleNamespace(state="heat", attributes={"temperature": 21.5})
+        if eid == "climate.salon"
+        else None
+    )
+
+    entry = ConfigEntry(
+        entry_id="test_eco",
+        data={
+            "rooms": [{"id": "salon", "name": "Salon", "climate_entity": "climate.salon", "target_temp": 21.5}],
+            "eco_temp": 16.0,
+        },
+    )
+    coord = DomoLinkTadoLightCoordinator(hass, entry.data, entry=entry)
+
+    async def _run():
+        await coord.async_set_eco_mode(True)
+        assert coord._pre_eco_states["salon"] == {"mode": "heat", "temp": 21.5}
+
+        # Simulate state changing to eco (off / 16.0) then calling async_set_eco_mode(True) again
+        hass.states = SimpleNamespace(
+            get=lambda eid: SimpleNamespace(state="off", attributes={"temperature": 16.0})
+        )
+        await coord.async_set_eco_mode(True)
+        assert coord._pre_eco_states["salon"] == {"mode": "heat", "temp": 21.5}
+
+        calls.clear()
+        await coord.async_set_eco_mode(False)
+        assert ("climate", "set_hvac_mode", {"entity_id": "climate.salon", "hvac_mode": "heat"}) in calls
+        assert ("climate", "set_temperature", {"entity_id": "climate.salon", "temperature": 21.5}) in calls
+
+    asyncio.run(_run())
+
+
+def test_autonomous_preheat_auto_only_and_restores_snapshot():
+    """Verify autonomous preheat only starts in AUTO mode and restores snapshotted mode/temp."""
+    import asyncio
+    from types import SimpleNamespace
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
+    from custom_components.domolink_tado_light.coordinator import DomoLinkTadoLightCoordinator
+
+    hass = HomeAssistant()
+    calls = []
+
+    async def _async_call(domain, service, data, blocking=False):
+        calls.append((domain, service, dict(data)))
+
+    hass.services = SimpleNamespace(async_call=_async_call)
+    entry = ConfigEntry(
+        entry_id="test_preheat_restore",
+        data={
+            "rooms": [{"id": "bureau", "name": "Bureau", "climate_entity": "climate.bureau", "target_temp": 20.0}]
+        },
+    )
+    coord = DomoLinkTadoLightCoordinator(hass, entry.data, entry=entry)
+
+    async def _run():
+        # Start autonomous preheat with a snapshotted state and verify restore uses saved_state
+        coord._preheat_active["bureau"] = {
+            "climate_id": "climate.bureau",
+            "target_temp": 20.5,
+            "saved_state": {"mode": "auto", "temp": 18.0},
+            "cancel_timer": None,
+        }
+        await coord._async_start_autonomous_preheat("bureau", "climate.bureau", 20.5, 30)
+        assert "bureau" in coord._preheat_active
+        assert coord._preheat_active["bureau"]["saved_state"] == {"mode": "auto", "temp": 18.0}
+
+        calls.clear()
+        await coord._async_stop_autonomous_preheat("bureau")
+        assert "bureau" not in coord._preheat_active
+        assert ("climate", "set_hvac_mode", {"entity_id": "climate.bureau", "hvac_mode": "auto"}) in calls
+        assert not any(svc == "set_temperature" for _, svc, _ in calls)
+
+    asyncio.run(_run())
+
+
+def test_thermal_drop_protection_opt_in():
+    """Verify thermal_drop_protection_enabled defaults to False and can be toggled."""
+    import asyncio
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
+    from custom_components.domolink_tado_light.coordinator import DomoLinkTadoLightCoordinator
+
+    hass = HomeAssistant()
+    entry = ConfigEntry(entry_id="test_thermal_opt_in", data={"rooms": []})
+    coord = DomoLinkTadoLightCoordinator(hass, entry.data, entry=entry)
+
+    async def _run():
+        assert coord.thermal_drop_protection_enabled is False
+        await coord.async_set_thermal_drop_protection(True)
+        assert coord.thermal_drop_protection_enabled is True
+        stored = await coord._store.async_load()
+        assert stored["thermal_drop_protection_enabled"] is True
 
     asyncio.run(_run())

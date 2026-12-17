@@ -24,6 +24,7 @@ async def async_setup_entry(
     entities: list[SwitchEntity] = [
         DomoLinkGlobalEcoSwitch(coordinator, entry),
         DomoLinkWindowProtectionSwitch(coordinator, entry),
+        DomoLinkThermalDropSwitch(coordinator, entry),
         DomoLinkAdaptivePreheatSwitch(coordinator, entry),
     ]
     async_add_entities(entities)
@@ -89,6 +90,37 @@ class DomoLinkWindowProtectionSwitch(CoordinatorEntity[DomoLinkTadoLightCoordina
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_set_window_protection(False)
+
+
+class DomoLinkThermalDropSwitch(CoordinatorEntity[DomoLinkTadoLightCoordinator], SwitchEntity):
+    """Opt-in switch to toggle automatic heating cutoff on rapid thermal drop."""
+
+    _attr_icon = "mdi:thermometer-chevron-down"
+
+    def __init__(self, coordinator: DomoLinkTadoLightCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self.entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_thermal_drop_protection_switch"
+        self._attr_name = f"{NAME} Protection Chute Thermique"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.entry.entry_id)},
+            name=NAME,
+            manufacturer="SocrateMobile",
+            model="Climate Central Companion",
+        )
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self.coordinator.data.get("thermal_drop_protection_enabled", False))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_thermal_drop_protection(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_thermal_drop_protection(False)
 
 
 class DomoLinkAdaptivePreheatSwitch(CoordinatorEntity[DomoLinkTadoLightCoordinator], SwitchEntity):
