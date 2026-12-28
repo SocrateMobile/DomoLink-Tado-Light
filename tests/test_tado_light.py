@@ -24,7 +24,7 @@ def test_manifest_structure_and_version():
 
     assert manifest["domain"] == "domolink_tado_light"
     assert manifest["name"] == "DomoLink-Tado-Light"
-    assert manifest["version"] == "1.0.6"
+    assert manifest["version"] == "1.0.7"
     assert manifest["codeowners"] == ["@SocrateMobile"]
     assert manifest["iot_class"] == "calculated"
 
@@ -341,5 +341,93 @@ def test_thermal_drop_protection_opt_in():
         assert coord.thermal_drop_protection_enabled is True
         stored = await coord._store.async_load()
         assert stored["thermal_drop_protection_enabled"] is True
+
+    asyncio.run(_run())
+
+
+def test_preheat_overlap_takeovers_window_restore_unload_and_eco_off():
+    """Verify Frenck review fixes: preheat overlap takeovers, window temp restore, unload restore, and eco off no-op."""
+    import asyncio
+    from types import SimpleNamespace
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
+    from custom_components.domolink_tado_light.coordinator import DomoLinkTadoLightCoordinator
+
+    hass = HomeAssistant()
+    calls = []
+
+    async def _async_call(domain, service, data, blocking=False):
+        calls.append((domain, service, dict(data)))
+
+    hass.services = SimpleNamespace(async_call=_async_call, has_service=lambda d, s: False)
+    hass.config = SimpleNamespace(components=set())
+    hass.config_entries = SimpleNamespace(async_entries=lambda d: [])
+    hass.states = SimpleNamespace(
+        get=lambda eid: SimpleNamespace(state="heat", attributes={"temperature": 21.0})
+        if eid == "climate.salon"
+        else None
+    )
+    entry = ConfigEntry(
+        entry_id="test_handback",
+        data={
+            "rooms": [{"id": "salon", "name": "Salon", "climate_entity": "climate.salon", "target_temp": 20.0}]
+        },
+    )
+    coord = DomoLinkTadoLightCoordinator(hass, entry.data, entry=entry)
+
+    async def _run():
+        # 1. Eco off while eco is NOT active must do nothing
+        calls.clear()
+        await coord.async_set_eco_mode(False)
+        assert calls == []
+
+        # 2. Boost overlapping an active preheat carries over preheat's saved_state ("auto")
+        coord._preheat_active["salon"] = {
+            "climate_id": "climate.salon",
+            "target_temp": 20.5,
+            "saved_state": {"mode": "auto", "temp": 19.0},
+            "cancel_timer": None,
+        }
+        calls.clear()
+        await coord.async_smart_boost(room_id="salon", temperature=23.0, duration_minutes=15)
+        assert "salon" not in coord._preheat_active
+        assert coord._pre_boost_states["salon"] == {"mode": "auto", "temp": 19.0}
+
+        # Unload must restore the active boost before clearing
+        calls.clear()
+        await coord.async_unload()
+        assert ("climate", "set_hvac_mode", {"entity_id": "climate.salon", "hvac_mode": "auto"}) in calls
+        assert coord._pre_boost_states == {}
+
+        # 3. Eco overlapping an active preheat carries over preheat's saved_state ("auto")
+        coord._preheat_active["salon"] = {
+            "climate_id": "climate.salon",
+            "target_temp": 20.5,
+            "saved_state": {"mode": "auto", "temp": 19.0},
+            "cancel_timer": None,
+        }
+        calls.clear()
+        await coord.async_set_eco_mode(True)
+        assert "salon" not in coord._preheat_active
+        assert coord._pre_eco_states["salon"] == {"mode": "auto", "temp": 19.0}
+        # Stopping a lingering preheat while eco is active must NOT write to climate
+        calls.clear()
+        await coord._async_stop_autonomous_preheat(
+            "salon",
+            {"climate_id": "climate.salon", "saved_state": {"mode": "auto", "temp": 19.0}},
+        )
+        assert calls == []
+
+        # Turning eco off restores "auto"
+        await coord.async_set_eco_mode(False)
+        assert ("climate", "set_hvac_mode", {"entity_id": "climate.salon", "hvac_mode": "auto"}) in calls
+
+        # 4. Window cut restore restores BOTH mode and saved temperature
+        calls.clear()
+        await coord._async_restore_window_cut(
+            "salon", "climate.salon", {"mode": "heat", "temp": 20.5, "reason": "window"}
+        )
+        assert ("climate", "set_hvac_mode", {"entity_id": "climate.salon", "hvac_mode": "heat"}) in calls
+        assert ("climate", "set_temperature", {"entity_id": "climate.salon", "temperature": 20.5}) in calls
 
     asyncio.run(_run())

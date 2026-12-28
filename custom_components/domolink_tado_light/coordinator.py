@@ -169,8 +169,8 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._unsub_listeners.append(unsub)
 
-    def async_unload(self) -> None:
-        """Unload coordinator and cancel active listeners."""
+    async def async_unload(self) -> None:
+        """Unload coordinator, restore active takeovers, and cancel active listeners."""
         for unsub in self._unsub_listeners:
             unsub()
         self._unsub_listeners.clear()
@@ -179,15 +179,64 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cancel()
         self._boost_cancel_callbacks.clear()
 
-        for info in self._preheat_active.values():
-            cancel_timer = info.get("cancel_timer")
-            if cancel_timer:
-                cancel_timer()
-        self._preheat_active.clear()
-
         for cancel in self._thermal_window_cut_timers.values():
             cancel()
         self._thermal_window_cut_timers.clear()
+
+        room_climate_map: dict[str, str] = {}
+        for room in self.rooms_config:
+            rid = room.get(CONF_ROOM_ID) or room.get(CONF_ROOM_NAME, "")
+            cid = room.get(CONF_ROOM_CLIMATE_ENTITY)
+            if rid and cid:
+                room_climate_map[rid] = cid
+
+        restore_by_climate: dict[str, dict[str, Any]] = {}
+
+        for rid, info in list(self._preheat_active.items()):
+            cancel_timer = info.get("cancel_timer")
+            if cancel_timer:
+                cancel_timer()
+            cid = info.get("climate_id") or room_climate_map.get(rid)
+            saved = info.get("saved_state")
+            if cid and saved:
+                restore_by_climate[cid] = saved
+        self._preheat_active.clear()
+
+        for rid, saved in list(self._pre_boost_states.items()):
+            cid = room_climate_map.get(rid)
+            if cid and saved:
+                restore_by_climate[cid] = saved
+        self._pre_boost_states.clear()
+
+        for rid, saved in list(self._window_cut_states.items()):
+            cid = room_climate_map.get(rid)
+            if cid and saved:
+                restore_by_climate[cid] = saved
+        self._window_cut_states.clear()
+
+        for rid, saved in list(self._pre_eco_states.items()):
+            cid = room_climate_map.get(rid)
+            if cid and saved:
+                restore_by_climate[cid] = saved
+        self._pre_eco_states.clear()
+
+        if restore_by_climate:
+            await asyncio.gather(
+                *(
+                    self._async_restore_climate_state(cid, saved)
+                    for cid, saved in restore_by_climate.items()
+                )
+            )
+
+    def _cancel_preheat_for_takeover(self, room_id: str) -> dict[str, Any] | None:
+        """End an active preheat without writing to climate and return its saved state."""
+        preheat_info = self._preheat_active.pop(room_id, None)
+        if not preheat_info:
+            return None
+        cancel_timer = preheat_info.get("cancel_timer")
+        if cancel_timer:
+            cancel_timer()
+        return preheat_info.get("saved_state")
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch and calculate data periodically."""
@@ -329,9 +378,16 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     and hvac_mode != HVACMode.OFF
                 ):
                     reason = "window" if trigger_window else "thermal_drop"
+                    preheat_saved = self._cancel_preheat_for_takeover(room_id)
+                    if preheat_saved:
+                        saved_mode = preheat_saved.get("mode") or HVACMode.AUTO
+                        saved_temp = preheat_saved.get("temp")
+                    else:
+                        saved_mode = hvac_mode or HVACMode.AUTO
+                        saved_temp = target_temp
                     self._window_cut_states[room_id] = {
-                        "mode": hvac_mode or HVACMode.AUTO,
-                        "temp": target_temp,
+                        "mode": saved_mode,
+                        "temp": saved_temp,
                         "reason": reason,
                     }
                     self.hass.async_create_task(
@@ -360,6 +416,7 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and not self.eco_mode_active
                 and not window_open
                 and room_id not in self._window_cut_states
+                and room_id not in self._pre_boost_states
             ):
                 if (
                     climate_id
@@ -390,6 +447,7 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 window_open
                 or self.eco_mode_active
                 or room_id in self._window_cut_states
+                or room_id in self._pre_boost_states
                 or (
                     indoor_temp is not None
                     and target_temp is not None
@@ -401,9 +459,14 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     cancel_timer = preheat_info.get("cancel_timer")
                     if cancel_timer:
                         cancel_timer()
-                    self.hass.async_create_task(
-                        self._async_stop_autonomous_preheat(room_id, preheat_info)
-                    )
+                    if not (
+                        self.eco_mode_active
+                        or room_id in self._window_cut_states
+                        or room_id in self._pre_boost_states
+                    ):
+                        self.hass.async_create_task(
+                            self._async_stop_autonomous_preheat(room_id, preheat_info)
+                        )
 
             rooms_data[room_id] = {
                 "config": room,
@@ -485,17 +548,15 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         climate_id: str,
         saved: dict[str, Any] | None = None,
     ) -> None:
-        """Restore climate state when window closes."""
+        """Restore climate state (mode and temperature) when window closes."""
         if saved is None:
             saved = self._window_cut_states.pop(room_id, None)
         if saved:
             target_mode = saved.get("mode") or HVACMode.AUTO
             _LOGGER.info("Fenêtre refermée dans %s: reprise du mode %s sur %s", room_id, target_mode, climate_id)
-            await self.hass.services.async_call(
-                CLIMATE_DOMAIN,
-                SERVICE_SET_HVAC_MODE,
-                {ATTR_ENTITY_ID: climate_id, ATTR_HVAC_MODE: target_mode},
-                blocking=False,
+            await self._async_restore_climate_state(
+                climate_id,
+                {"mode": target_mode, "temp": saved.get("temp")},
             )
 
     async def _async_start_autonomous_preheat(
@@ -578,6 +639,16 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cancel_timer = info.get("cancel_timer")
         if cancel_timer:
             cancel_timer()
+        if (
+            self.eco_mode_active
+            or room_id in self._window_cut_states
+            or room_id in self._pre_boost_states
+        ):
+            _LOGGER.debug(
+                "Préchauffage autonome annulé dans %s sans écraser la prise de contrôle active",
+                room_id,
+            )
+            return
         climate_id = info.get("climate_id")
         if climate_id:
             _LOGGER.info("Préchauffage autonome terminé dans %s: restauration sur %s", room_id, climate_id)
@@ -730,13 +801,17 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not climate_id:
                 continue
 
+            preheat_saved = self._cancel_preheat_for_takeover(rid)
             if rid not in self._pre_boost_states:
-                state = self.hass.states.get(climate_id)
-                if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                    self._pre_boost_states[rid] = {
-                        "mode": state.state,
-                        "temp": state.attributes.get(ATTR_TEMPERATURE),
-                    }
+                if preheat_saved:
+                    self._pre_boost_states[rid] = dict(preheat_saved)
+                else:
+                    state = self.hass.states.get(climate_id)
+                    if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                        self._pre_boost_states[rid] = {
+                            "mode": state.state,
+                            "temp": state.attributes.get(ATTR_TEMPERATURE),
+                        }
 
             # Appliquer le boost
             tasks.append(
@@ -788,13 +863,17 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if not climate_id:
                         continue
 
+                    preheat_saved = self._cancel_preheat_for_takeover(rid)
                     if not was_eco_active and rid not in self._pre_eco_states:
-                        state = self.hass.states.get(climate_id)
-                        if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                            self._pre_eco_states[rid] = {
-                                "mode": state.state,
-                                "temp": state.attributes.get(ATTR_TEMPERATURE),
-                            }
+                        if preheat_saved:
+                            self._pre_eco_states[rid] = dict(preheat_saved)
+                        else:
+                            state = self.hass.states.get(climate_id)
+                            if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                                self._pre_eco_states[rid] = {
+                                    "mode": state.state,
+                                    "temp": state.attributes.get(ATTR_TEMPERATURE),
+                                }
 
                     tasks.append(
                         self.hass.services.async_call(
@@ -809,6 +888,10 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             # 2. En fallback, passage sur DomoLink-Tado
             elif self._has_domolink_tado() and self.hass.services.has_service("domolink_tado", "set_eco_all"):
+                for room in self.rooms_config:
+                    rid = room.get(CONF_ROOM_ID) or room.get(CONF_ROOM_NAME, "")
+                    if rid:
+                        self._cancel_preheat_for_takeover(rid)
                 await self.hass.services.async_call(
                     "domolink_tado",
                     "set_eco_all",
@@ -825,13 +908,17 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if not climate_id:
                         continue
 
+                    preheat_saved = self._cancel_preheat_for_takeover(rid)
                     if not was_eco_active and rid not in self._pre_eco_states:
-                        state = self.hass.states.get(climate_id)
-                        if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                            self._pre_eco_states[rid] = {
-                                "mode": state.state,
-                                "temp": state.attributes.get(ATTR_TEMPERATURE),
-                            }
+                        if preheat_saved:
+                            self._pre_eco_states[rid] = dict(preheat_saved)
+                        else:
+                            state = self.hass.states.get(climate_id)
+                            if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                                self._pre_eco_states[rid] = {
+                                    "mode": state.state,
+                                    "temp": state.attributes.get(ATTR_TEMPERATURE),
+                                }
 
                     tasks.append(
                         self.hass.services.async_call(
@@ -859,8 +946,8 @@ class DomoLinkTadoLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if restore_tasks:
                     await asyncio.gather(*restore_tasks)
                 self._pre_eco_states.clear()
-            else:
-                # Reprise du planning auto partout
+            elif was_eco_active:
+                # Reprise du planning auto uniquement si le mode Éco était actif (ex. via DomoLink-Tado)
                 await self.async_resume_all_schedules()
 
         self.async_set_updated_data(self._calculate_all())

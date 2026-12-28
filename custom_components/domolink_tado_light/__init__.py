@@ -87,7 +87,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         coordinator: DomoLinkTadoLightCoordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
         if coordinator:
-            coordinator.async_unload()
+            await coordinator.async_unload()
         if not hass.data[DOMAIN]:
             hass.data.pop(DOMAIN, None)
             hass.services.async_remove(DOMAIN, SERVICE_RESUME_ALL)
